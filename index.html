@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://*.supabase.co; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="robots" content="noindex">
+<title>R3 Nexus management dashboard</title>
+<!--
+  Data-free shell (docs/DASHBOARD.md). Holds code only: no data, no project address, no keys. It signs in with a
+  Supabase Auth email sign-in link or one-time code (sign-ups disabled, so only invited viewers can get one), calls the Edge
+  Function dashboard-data with the signed-in user's access token, and shows the dashboard fragment that
+  dashboard_render.py rendered when the payload was published (one source of truth for the layout).
+  The project URL and the public (anon / publishable) key are typed in once and kept in this browser only.
+  The service role key never comes near this page.
+-->
+<style>
+body{font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;margin:28px auto;max-width:1120px;padding:0 20px;color:#1b1b1b;background:#fff}
+.box{border:1px solid #ccc;border-radius:8px;padding:14px 16px;margin:14px 0;max-width:520px}
+label{display:block;margin:8px 0 2px;font-weight:600}input{font:inherit;padding:6px 8px;width:100%;box-sizing:border-box;border:1px solid #888;border-radius:4px}
+button{font:inherit;margin-top:10px;padding:6px 14px;border:1px solid #1b1b1b;border-radius:4px;background:#1b1b1b;color:#fff;cursor:pointer}
+button.alt{background:#fff;color:#1b1b1b}#msg{margin:10px 0;font-weight:600}#msg.err{color:#8a1020}
+.hide{display:none}.na{color:#8a1020;font-weight:600}.sub{color:#444;font-size:13px}
+@media print{#top,#login,#settings{display:none}}
+</style>
+</head>
+<body>
+<div id="top"><h1>R3 Nexus management dashboard</h1><p class="sub">Read-only. Signed-in viewers on the approved list only.</p></div>
+<div id="msg" role="status" aria-live="polite"></div>
+
+<form id="settings" class="box hide" autocomplete="off">
+  <p class="sub">First use on this browser: enter the Supabase project URL and the public (anon / publishable) key from
+  Supabase &gt; Project Settings &gt; API. Never enter the service role key here.</p>
+  <label for="url">Project URL</label><input id="url" placeholder="https://your-project.supabase.co" required>
+  <label for="anon">Public (anon) key</label><input id="anon" required>
+  <button type="submit">Save</button>
+</form>
+
+<div id="login" class="hide">
+  <form id="emailForm" class="box">
+    <label for="email">Email</label><input id="email" type="email" autocomplete="email" required>
+    <button type="submit">Send sign-in email</button>
+  </form>
+  <form id="codeForm" class="box">
+    <p class="sub">Normally you only need to click the link in the email: it opens this page signed in. Use this box
+    only if that fails: paste the whole address of the page the link opened, then press Sign in.</p>
+    <label for="code">Address of the page that opened (only if needed)</label><input id="code" autocomplete="off" required>
+    <button type="submit">Sign in</button>
+  </form>
+</div>
+
+<div id="bar" class="hide"><button id="reload" class="alt" type="button">Refresh</button>
+  <button id="signout" class="alt" type="button">Sign out</button></div>
+<main id="dash"></main>
+
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var cfg = { url: localStorage.getItem("r3n_url") || "", anon: localStorage.getItem("r3n_anon") || "" };
+  function msg(text, err) { $("msg").textContent = text || ""; $("msg").className = err ? "err" : ""; }
+  function show(id, on) { $(id).classList.toggle("hide", !on); }
+  // Signed in on this browser until "Sign out": the short-lived access token lives in sessionStorage, the refresh
+  // token in localStorage. Neither is ever sent anywhere except this project's own auth service.
+  function token() { return sessionStorage.getItem("r3n_token"); }
+  function keep(body) {
+    sessionStorage.setItem("r3n_token", body.access_token);
+    if (body.refresh_token) localStorage.setItem("r3n_refresh", body.refresh_token);
+  }
+  function forget() { sessionStorage.removeItem("r3n_token"); localStorage.removeItem("r3n_refresh"); }
+  function renew() {
+    var rt = localStorage.getItem("r3n_refresh");
+    if (!rt) return Promise.resolve(false);
+    return auth("token?grant_type=refresh_token", { refresh_token: rt }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (b) {
+        if (!r.ok || !b.access_token) { if (r.status >= 400 && r.status < 500) forget(); return false; }
+        keep(b);
+        return true;
+      });
+    }).catch(function () { return false; });
+  }
+
+  function auth(path, body) {
+    return fetch(cfg.url + "/auth/v1/" + path, {
+      method: "POST", headers: { apikey: cfg.anon, "Content-Type": "application/json" }, body: JSON.stringify(body)
+    });
+  }
+
+  // Remove anything active from the fragment before showing it (it is escaped server side; this is a second guard).
+  function safe(htmlText) {
+    var doc = new DOMParser().parseFromString("<div>" + htmlText + "</div>", "text/html");
+    doc.querySelectorAll("script,iframe,object,embed,link,img,meta,base,form").forEach(function (n) { n.remove(); });
+    doc.querySelectorAll("*").forEach(function (n) {
+      Array.prototype.slice.call(n.attributes).forEach(function (a) {
+        if (/^on/i.test(a.name) || /^(href|src|action|formaction|xlink:href)$/i.test(a.name)) n.removeAttribute(a.name);
+      });
+    });
+    return doc.body.firstChild.innerHTML;
+  }
+
+  function unavailable(reason) {
+    $("dash").innerHTML = "";
+    var p = document.createElement("p");
+    p.className = "na";
+    p.textContent = "Dashboard unavailable: " + reason;
+    $("dash").appendChild(p);
+  }
+
+  function load(retried) {
+    msg("Loading...");
+    fetch(cfg.url + "/functions/v1/dashboard-data", {
+      method: "GET", headers: { apikey: cfg.anon, Authorization: "Bearer " + token() }
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (b) { return { status: r.status, body: b }; });
+    }).then(function (res) {
+      if (res.status === 401) {
+        sessionStorage.removeItem("r3n_token");
+        if (retried) { forget(); start(); msg("Please sign in again.", true); return; }
+        return renew().then(function (ok) { if (ok) { show("login", false); show("bar", true); load(true); } else { start(); msg("Please sign in again.", true); } });
+      }
+      if (res.status !== 200 || !res.body.html) {
+        unavailable((res.body.reason || res.body.error || ("status " + res.status)));
+        msg("");
+        return;
+      }
+      $("dash").innerHTML = safe(res.body.html);
+      msg("");
+    }).catch(function () { unavailable("the data service could not be reached"); msg(""); });
+  }
+
+  function start() {
+    var configured = /^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(cfg.url) && cfg.anon;
+    show("settings", !configured);
+    show("login", configured && !token());
+    show("bar", configured && !!token());
+    if (configured && token()) { load(); return; }
+    $("dash").innerHTML = "";
+    if (configured && localStorage.getItem("r3n_refresh")) {
+      msg("Signing in...");
+      renew().then(function (ok) { msg(""); if (ok) start(); });
+    }
+  }
+
+  $("settings").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var url = $("url").value.trim().replace(/\/+$/, "");
+    if (!/^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(url)) { msg("The project URL must look like https://<project>.supabase.co", true); return; }
+    cfg = { url: url, anon: $("anon").value.trim() };
+    localStorage.setItem("r3n_url", cfg.url);
+    localStorage.setItem("r3n_anon", cfg.anon);
+    msg("");
+    start();
+  });
+
+  $("emailForm").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    // create_user false: sign-ups stay closed even if the project setting were changed
+    // When this page is hosted, the emailed link comes straight back here (the address must be on the project's
+    // redirect allow-list). Opened as a local file there is nowhere to come back to, so the link is pasted instead.
+    var back = location.protocol === "https:" ? "?redirect_to=" + encodeURIComponent(location.origin + location.pathname) : "";
+    auth("otp" + back, { email: $("email").value.trim(), create_user: false }).then(function (r) {
+      if (r.status === 429) { msg("The hourly limit on sign-in emails has been reached. Try again in about an hour.", true); return; }
+      if (!r.ok) { msg("No sign-in email could be sent. Only invited viewers can sign in.", true); return; }
+      msg("If this email is invited, a sign-in email is on its way.");
+    }).catch(function () { msg("Sign-in service could not be reached.", true); });
+  });
+
+  $("codeForm").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    // Either a 6-digit code, or the sign-in link copied from the email (its one-time token is exchanged here; the
+    // link itself is never opened). Only links to this project's own auth service are accepted.
+    var entered = $("code").value.trim(), body = null;
+    // The address of the page reached after clicking the emailed link also works: it carries the session after "#".
+    var frag = entered.indexOf("#") >= 0 ? new URLSearchParams(entered.slice(entered.indexOf("#") + 1)) : null;
+    if (frag && frag.get("access_token")) {
+      keep({ access_token: frag.get("access_token"), refresh_token: frag.get("refresh_token") });
+      $("code").value = "";
+      msg("");
+      start();
+      return;
+    }
+    if (frag && frag.get("error")) { msg("That link had already been used or had expired. Press \"Send sign-in email\" and use the new email.", true); return; }
+    if (/^[0-9]{6,10}$/.test(entered)) {
+      body = { type: "email", email: $("email").value.trim(), token: entered };
+    } else {
+      try {
+        var link = new URL(entered);
+        var kind = link.searchParams.get("type") || "", hash = link.searchParams.get("token") || link.searchParams.get("token_hash") || "";
+        if (link.origin === cfg.url && /^(magiclink|invite|email|signup)$/.test(kind) && hash) body = { type: kind, token_hash: hash };
+      } catch (e) { body = null; }
+    }
+    if (!body) { msg("Paste the whole address of the page that opened after you clicked the emailed link.", true); return; }
+    auth("verify", body).then(function (r) {
+      return r.json().then(function (b) { return { ok: r.ok, body: b }; });
+    }).then(function (res) {
+      if (!res.ok || !res.body.access_token) { msg("That did not work (links and codes are single-use and expire). Send a new sign-in email.", true); return; }
+      keep(res.body);
+      $("code").value = "";
+      msg("");
+      start();
+    }).catch(function () { msg("Sign-in service could not be reached.", true); });
+  });
+
+  $("reload").addEventListener("click", load);
+  $("signout").addEventListener("click", function () {
+    var t = token();
+    forget();
+    if (t) fetch(cfg.url + "/auth/v1/logout", { method: "POST", headers: { apikey: cfg.anon, Authorization: "Bearer " + t } });
+    start();
+  });
+
+  // Arriving from the emailed link (hosted page): the session is in the address after "#". Take it, then remove it
+  // from the address bar and history.
+  (function () {
+    if (location.hash.length < 2) return;
+    var h = new URLSearchParams(location.hash.slice(1));
+    if (!h.get("access_token") && !h.get("error")) return;
+    if (h.get("access_token")) keep({ access_token: h.get("access_token"), refresh_token: h.get("refresh_token") });
+    try { history.replaceState(null, "", location.pathname + location.search); } catch (e) { location.hash = ""; }
+    if (h.get("error")) setTimeout(function () { msg("That sign-in link had already been used or had expired. Send a new sign-in email.", true); }, 0);
+  })();
+
+  start();
+})();
+</script>
+</body>
+</html>
