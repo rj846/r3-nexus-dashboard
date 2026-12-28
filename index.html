@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://*.supabase.co; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://*.supabase.co; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; img-src data:">
 <meta name="robots" content="noindex">
 <title>R3 Nexus management dashboard</title>
 <!--
@@ -13,6 +13,9 @@
   dashboard_render.py rendered when the payload was published (one source of truth for the layout).
   The project URL and the public (anon / publishable) key are typed in once and kept in this browser only.
   The service role key never comes near this page.
+  "Upload statement" sends one Starling CSV to the Edge Function statement-upload, which accepts it only after a second
+  sign-in step (an authenticator app). The page checks nothing that matters: every rule is enforced by that function.
+  The file's own name is not sent. img-src data: is there only for the QR code shown while an authenticator is set up.
 -->
 <style>
 /* R3 brand: charcoal #424242, teal #1ECED6, yellow #F2E006, light #F5F5F5; Lato where installed (nothing is downloaded). */
@@ -25,18 +28,20 @@ body{font:15px/1.5 Lato,"Segoe UI",system-ui,-apple-system,sans-serif;margin:28p
 .box{background:#fff;border:0;border-radius:12px;padding:18px 20px;margin:16px 0;max-width:520px;box-sizing:border-box;box-shadow:0 1px 3px rgba(0,0,0,.08)}
 label{display:block;margin:10px 0 4px;font-size:12px;letter-spacing:.08em;text-transform:uppercase}
 input{font:inherit;padding:9px 10px;width:100%;box-sizing:border-box;border:1px solid #bdbdbd;border-radius:8px;background:#fff;color:#000}
+select{font:inherit;padding:9px 10px;width:100%;border:1px solid #bdbdbd;border-radius:8px;background:#fff;color:#000}
 input:focus{outline:3px solid #1ECED6;outline-offset:1px;border-color:#424242}
 button{font:inherit;margin-top:14px;padding:9px 20px;border:1px solid #424242;border-radius:999px;background:#424242;color:#fff;cursor:pointer;letter-spacing:.03em}
 button:hover{box-shadow:inset 0 -3px 0 #1ECED6}button:focus-visible{outline:3px solid #000;outline-offset:2px}
 button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
 #bar{text-align:right}
 #msg{margin:12px 0;font-weight:600}#msg.err{color:#8a1020}
-.hide{display:none}.na{color:#8a1020;font-weight:600}.sub{color:#555;font-size:13px}
+.hide{display:none}#up li{margin:6px 0}#up .alt{margin:12px 6px 0 0}#qr{width:200px;height:200px;background:#fff;padding:8px}#secret{word-break:break-all;font-family:monospace}.na{color:#8a1020;font-weight:600}.sub{color:#555;font-size:13px}
+#shellfresh{margin:12px 0;padding:12px 16px;border-radius:10px;background:#fff;border-left:6px solid #b00020;font-size:14px;max-width:1120px;box-sizing:border-box}#shellfresh.ok{border-left-color:#1ECED6}#shellfresh ul{margin:6px 0 0 18px;padding:0}
 @media print{#top,#login,#settings,#bar{display:none}body{background:#fff}}
 </style>
 </head>
 <body>
-<div id="top"><div class="eyebrow">R3 Physiotherapy</div><h1>R3 Nexus management dashboard</h1><div class="sub">Read-only. Signed-in viewers on the approved list only.</div></div>
+<div id="top"><div class="eyebrow">R3 Physiotherapy</div><h1>R3 Nexus management dashboard</h1><div class="sub">Signed-in viewers on the approved list only.</div></div>
 <div id="msg" role="status" aria-live="polite"></div>
 
 <form id="settings" class="box hide" autocomplete="off">
@@ -60,8 +65,33 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
   </form>
 </div>
 
-<div id="bar" class="hide"><button id="reload" class="alt" type="button">Refresh</button>
+<div id="bar" class="hide"><button id="upopen" class="alt" type="button">Upload statement</button>
+  <button id="reload" class="alt" type="button">Refresh</button>
   <button id="signout" class="alt" type="button">Sign out</button></div>
+<section id="up" class="box hide" aria-label="Upload a bank statement">
+  <b>Upload a bank statement</b>
+  <div id="upmsg" role="status" aria-live="polite"></div>
+  <div id="enrol" class="hide">
+    <p>Set up the second sign-in step, once. In 1Password or another authenticator app, scan this code, or type in the key below it.</p>
+    <img id="qr" alt="QR code for your authenticator app">
+    <p class="sub">Key: <span id="secret"></span></p>
+  </div>
+  <form id="mfaForm" class="hide" autocomplete="off">
+    <div id="pickBox" class="hide"><label for="pick">Which authenticator?</label><select id="pick"></select></div>
+    <label for="mfa">6-digit code from your authenticator app</label>
+    <input id="mfa" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
+    <button type="submit">Confirm</button>
+  </form>
+  <form id="fileForm" class="hide">
+    <label for="file">Starling statement (CSV), one month at a time</label>
+    <input id="file" type="file" accept=".csv,text/csv" required>
+    <button id="send" type="submit">Upload</button>
+  </form>
+  <div id="uplist" class="hide"><p class="sub">Your last uploads</p><ul id="upitems"></ul>
+    <button id="upcheck" class="alt" type="button">Check again</button></div>
+  <button id="upclose" class="alt" type="button">Close</button>
+</section>
+<div id="shellfresh" class="hide" role="alert"></div>
 <main id="dash"></main>
 
 <script>
@@ -109,7 +139,64 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
     return doc.body.firstChild.innerHTML;
   }
 
+  // ---- Freshness. A page that stays open grows older, so the age is re-checked here against this device's clock every
+  // 30 seconds, on focus and when the tab becomes visible; an age written by the server cannot do that. The verdict is
+  // PROVISIONAL unless the server says COMPLETE and every check below passes. Figures are never hidden: the last
+  // verified figures stay on show, with their age and the reason.
+  var SKEW_MS = 60000, shown = false, loadFailure = "", olderNote = "", timer = null;
+  function ts(s) { var t = s ? Date.parse(s) : NaN; return isNaN(t) ? null : t; }
+  function hrs(ms) { return (Math.round(ms / 360000) / 10).toFixed(1); }
+  function hwGet() { try { return Number(localStorage.getItem("r3n_hw")) || 0; } catch (e) { return 0; } }
+  function hwSet(v) { try { localStorage.setItem("r3n_hw", String(v)); } catch (e) { /* storage unavailable */ } }
+  function check(label, iso, now, limit, problems, lines, required) {
+    var t = ts(iso);
+    if (!iso) { lines.push(label + ": never"); if (required) problems.push(label + " has never been recorded"); return; }
+    if (t === null) { lines.push(label + ": invalid timestamp"); problems.push(label + " has an invalid timestamp"); return; }
+    if (t - now > SKEW_MS) { lines.push(label + ": dated in the future"); problems.push(label + " is dated in the future (this device's clock or the payload is wrong)"); return; }
+    var age = Math.max(0, now - t);
+    lines.push(label + ": " + hrs(age) + " h ago" + (age > limit ? " (STALE)" : ""));
+    if (age > limit) problems.push(label + " is " + hrs(age) + " h old");
+  }
+  function freshen() {
+    var box = $("shellfresh");
+    if (!shown) { box.classList.add("hide"); return; }
+    var f = $("fresh"), now = Date.now(), problems = [], lines = [];
+    if (!f) {
+      problems.push("This page carries no freshness statement");
+    } else {
+      var MAX_HOURS = 26;  // approved maximum, enforced here whatever the payload says (a payload may only be stricter)
+      var rawLimit = f.getAttribute("data-limit-hours");
+      var asked = (rawLimit === null || String(rawLimit).trim() === "") ? NaN : Number(rawLimit);
+      // missing or non-numeric: the approved maximum. Numeric but not positive: invalid, so fail closed (everything stale).
+      // Larger than the maximum: clamped. Smaller (stricter): honoured.
+      var hours = isNaN(asked) ? MAX_HOURS : (asked <= 0 ? 0 : Math.min(asked, MAX_HOURS));
+      var limit = hours * 3600000;
+      check("Page generated", f.getAttribute("data-gen"), now, limit, problems, lines, true);
+      check("Last successful processing", f.getAttribute("data-proc"), now, limit, problems, lines, true);
+      check("Last successful reconciliation", f.getAttribute("data-recon"), now, limit, problems, lines, true);
+      check("Last successful publication", f.getAttribute("data-pub"), now, limit, problems, lines, false);
+      var rr = f.getAttribute("data-recon-result") || "unknown";
+      lines.push("Stored reconciliation result: " + rr);
+      if (rr !== "pass") problems.push("Stored reconciliation result is " + rr);
+      if (f.getAttribute("data-status") !== "COMPLETE") problems.push("The server marked these figures PROVISIONAL (reasons are in the statement above)");
+    }
+    if (olderNote) problems.push(olderNote);
+    if (loadFailure) problems.push("The last attempt to refresh failed (" + loadFailure + "); the figures shown are from the earlier load");
+    box.textContent = "";
+    box.className = problems.length ? "" : "ok";
+    var head = document.createElement("b");
+    head.textContent = problems.length ? "PROVISIONAL: do not treat these figures as the current position. " : "COMPLETE: every freshness check passed on this device. ";
+    box.appendChild(head);
+    var ul = document.createElement("ul");
+    problems.concat(lines).forEach(function (x) { var li = document.createElement("li"); li.textContent = x; ul.appendChild(li); });
+    box.appendChild(ul);
+    if (!timer) timer = setInterval(freshen, 30000);
+  }
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) freshen(); });
+  window.addEventListener("focus", freshen);
+
   function unavailable(reason) {
+    if (shown && $("dash").firstChild) { loadFailure = reason; freshen(); return; }  // keep the last verified figures on show
     $("dash").innerHTML = "";
     var p = document.createElement("p");
     p.className = "na";
@@ -120,7 +207,7 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
   function load(retried) {
     msg("Loading...");
     fetch(cfg.url + "/functions/v1/dashboard-data", {
-      method: "GET", headers: { apikey: cfg.anon, Authorization: "Bearer " + token() }
+      method: "GET", cache: "no-store", headers: { apikey: cfg.anon, Authorization: "Bearer " + token() }
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (b) { return { status: r.status, body: b }; });
     }).then(function (res) {
@@ -135,6 +222,12 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
         return;
       }
       $("dash").innerHTML = safe(res.body.html);
+      loadFailure = "";
+      shown = true;
+      var g = ts(($("fresh") || { getAttribute: function () { return ""; } }).getAttribute("data-gen")), hw = hwGet();
+      olderNote = (g !== null && hw && g < hw - 60000) ? "This page is older than one already shown on this device (cached or rolled back)" : "";
+      if (g !== null && g > hw && g - Date.now() <= SKEW_MS) hwSet(g);
+      freshen();
       msg("");
     }).catch(function () { unavailable("the data service could not be reached"); msg(""); });
   }
@@ -147,6 +240,7 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
     show("top", !(configured && token()));  // the dashboard brings its own header
     if (configured && token()) { load(); return; }
     $("dash").innerHTML = "";
+    shown = false; loadFailure = ""; olderNote = ""; freshen();
     if (configured && localStorage.getItem("r3n_refresh")) {
       msg("Signing in...");
       renew().then(function (ok) { msg(""); if (ok) start(); });
@@ -213,9 +307,153 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
     }).catch(function () { msg("Sign-in service could not be reached.", true); });
   });
 
+  // ---- Upload statement. The Edge Function decides; this only asks and shows the answer.
+  var factor = null, sending = false;
+  var SAID = {
+    not_allowed: "This sign-in is not allowed to upload statements.",
+    authenticator_not_approved: "That authenticator is set up, but it has not been approved for uploads. Nothing was uploaded.",
+    suspended: "R3 Nexus is switched off at the moment, so nothing was uploaded.",
+    not_a_csv: "That is not a CSV file. In Starling, choose the CSV option when you export the statement.",
+    not_a_starling_csv: "That file does not look like a Starling statement CSV. Nothing was uploaded.",
+    too_large: "That file is too large for a monthly statement. Nothing was uploaded.",
+    already_imported: "That statement is already in Nexus. Nothing was changed.",
+    one_at_a_time: "Your last upload is still being checked. Wait for its result, then upload the next one.",
+    inbox_not_private: "The private inbox did not pass its safety check, so nothing was uploaded.",
+    not_stored: "The upload could not be confirmed. Press Check again before you retry."
+  };
+  var WHY = { malware: "the virus scan found a problem", not_a_readable_statement: "it could not be read as a statement" };
+  function upmsg(text, err) { $("upmsg").textContent = text || ""; $("upmsg").className = err ? "na" : ""; }
+  function authed(path, opts, retried) {
+    var o = opts || {}, headers = { apikey: cfg.anon, Authorization: "Bearer " + token() };
+    if (o.type) headers["Content-Type"] = o.type;
+    return fetch(cfg.url + path, { method: o.method || "GET", cache: "no-store", headers: headers, body: o.body }).then(function (r) {
+      if (r.status === 401 && !retried) {
+        return renew().then(function (ok) { return ok ? authed(path, opts, true) : { status: 401, body: {} }; });
+      }
+      return r.json().catch(function () { return {}; }).then(function (b) { return { status: r.status, body: b }; });
+    });
+  }
+  function factors(path, method, body) {
+    return authed("/auth/v1/" + path, { method: method, type: body ? "application/json" : "", body: body ? JSON.stringify(body) : undefined });
+  }
+  function upError(res) {
+    if (res.status === 401) { closeUpload(); forget(); start(); msg("Please sign in again.", true); return; }
+    if (res.body.error === "code_required") { askCode(); return; }
+    if (res.body.error === "authenticator_not_approved") { askCode(SAID.authenticator_not_approved); return; }
+    upmsg(SAID[res.body.error] || "The upload service is not available just now. Nothing was uploaded.", true);
+  }
+  function lost() { upmsg("The upload service could not be reached. Press Check again before you retry.", true); show("uplist", true); }
+  function day(iso) { return /^\d{4}-\d{2}-\d{2}$/.test(iso || "") ? iso.slice(8) + "/" + iso.slice(5, 7) + "/" + iso.slice(0, 4) : "unknown date"; }
+  function describe(u) {
+    var when = /^nexus-(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)/.exec(u.ref || "");
+    var text = (when ? when[3] + "/" + when[2] + "/" + when[1] + " " + when[4] + ":" + when[5] + " UTC: " : "");
+    if (u.state === "waiting") return text + "received, waiting for its checks";
+    if (u.state === "quarantined") return text + "blocked, not imported (" + (WHY[u.reasons] || "it did not pass the safety checks") + ")";
+    if (u.state === "not_stored") return text + "did not arrive. Please upload it again";
+    text += u.state === "duplicate" ? "already in Nexus, nothing added" : u.state === "imported" ? "imported" : "unknown result";
+    if (u.period_start) text += ", " + day(u.period_start) + " to " + day(u.period_end) + ", " + u.txn_count + " transactions";
+    if (u.state === "imported" && u.totals !== "verified") text += ". Its totals are NOT verified yet";
+    return text;
+  }
+  function status() {
+    return authed("/functions/v1/statement-upload").then(function (res) {
+      if (res.status !== 200) { upError(res); return false; }
+      $("upitems").textContent = "";
+      (res.body.uploads || []).forEach(function (u) { var li = document.createElement("li"); li.textContent = describe(u); $("upitems").appendChild(li); });
+      if (!$("upitems").firstChild) { var none = document.createElement("li"); none.textContent = "None yet"; $("upitems").appendChild(none); }
+      show("mfaForm", false); show("enrol", false); show("fileForm", true); show("uplist", true);
+      return true;
+    }).catch(function () { lost(); return false; });
+  }
+  function made(iso) { return day(String(iso || "").slice(0, 10)); }
+  // Ask for a code. With more than one confirmed authenticator the person chooses: only the function knows which is approved.
+  function askCode(note) {
+    show("fileForm", false); show("uplist", false); show("enrol", false); show("mfaForm", false); show("pickBox", false);
+    factor = null;
+    return factors("user").then(function (res) {
+      if (res.status !== 200) { upError(res); return; }
+      var all = res.body.factors || [];
+      var good = all.filter(function (f) { return f.status === "verified" && f.factor_type === "totp"; });
+      if (note && good.length < 2) { upmsg(note, true); return; }     // nothing else to choose: say why and stop
+      if (good.length) {
+        var used = $("pick").value;
+        $("pick").textContent = "";
+        good.forEach(function (f) {
+          var o = document.createElement("option");
+          o.value = f.id; o.textContent = (f.friendly_name || "Authenticator") + ", added " + made(f.created_at);
+          $("pick").appendChild(o);
+        });
+        // after a refusal, offer one that has not just been tried
+        var next = note ? good.filter(function (f) { return f.id !== used; })[0] : good.filter(function (f) { return f.id === used; })[0];
+        $("pick").value = (next || good[0]).id;
+        show("pickBox", good.length > 1);
+        upmsg(note ? note + " Choose the approved one and enter its code." : "Enter the code from your authenticator app.", !!note);
+        show("mfaForm", true); $("mfa").focus();
+        return;
+      }
+      return setUp(all);
+    }).catch(lost);
+  }
+  // A first authenticator. Only a set-up that THIS page started and did not finish is removed; any other is left alone.
+  function setUp(all) {
+    var mine = localStorage.getItem("r3n_setup"), old = all.filter(function (f) { return mine && f.id === mine && f.status !== "verified"; })[0];
+    return (old ? factors("factors/" + encodeURIComponent(old.id), "DELETE") : Promise.resolve()).then(function () {
+      localStorage.removeItem("r3n_setup");
+      // the time keeps the name different from any other authenticator's: the auth service refuses two of the same name
+      return factors("factors", "POST", { factor_type: "totp", friendly_name: "R3 Nexus " + new Date().toISOString().slice(0, 19).replace("T", " ") });
+    }).then(function (r) {
+      if (r.status !== 200 || !r.body.totp) { upmsg("The second sign-in step could not be set up. Close this and try again.", true); return; }
+      factor = r.body.id;
+      localStorage.setItem("r3n_setup", factor);
+      var qr = r.body.totp.qr_code || "";
+      $("qr").src = qr.indexOf("data:image/svg+xml") === 0 ? qr : "data:image/svg+xml;utf-8," + encodeURIComponent(qr);
+      $("secret").textContent = r.body.totp.secret || "";
+      upmsg(""); show("enrol", true); show("mfaForm", true);
+    });
+  }
+  function clearSecret() { $("qr").removeAttribute("src"); $("secret").textContent = ""; $("mfa").value = ""; }
+  function closeUpload() { clearSecret(); $("file").value = ""; show("up", false); }
+  $("upopen").addEventListener("click", function () { show("up", true); show("mfaForm", false); show("enrol", false); show("fileForm", false); show("uplist", false); upmsg("Checking..."); status().then(function (ok) { if (ok) upmsg(""); }); });
+  $("upclose").addEventListener("click", closeUpload);
+  $("upcheck").addEventListener("click", function () { upmsg("Checking..."); status().then(function (ok) { if (ok) upmsg(""); }); });
+  $("mfaForm").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var code = $("mfa").value.trim();
+    if ($("enrol").classList.contains("hide")) factor = $("pick").value;
+    if (!factor || !/^[0-9]{6}$/.test(code)) { upmsg("Enter the 6-digit code.", true); return; }
+    factors("factors/" + encodeURIComponent(factor) + "/challenge", "POST", {}).then(function (c) {
+      if (c.status !== 200) return c;
+      return factors("factors/" + encodeURIComponent(factor) + "/verify", "POST", { challenge_id: c.body.id, code: code });
+    }).then(function (r) {
+      $("mfa").value = "";
+      if (r.status !== 200 || !r.body.access_token) { upmsg(r.status === 429 ? "Too many tries. Wait a minute, then use a new code." : "That code did not work. Use the newest code in the app.", true); return; }
+      keep(r.body);
+      if (localStorage.getItem("r3n_setup") === factor) localStorage.removeItem("r3n_setup");
+      clearSecret();
+      show("enrol", false); show("mfaForm", false);
+      upmsg("");
+      return status();
+    }).catch(lost);
+  });
+  $("fileForm").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var f = $("file").files[0];
+    if (!f || sending) return;
+    if (!/\.csv$/i.test(f.name)) { upmsg(SAID.not_a_csv, true); return; }
+    sending = true; $("send").disabled = true;
+    upmsg("Uploading...");
+    authed("/functions/v1/statement-upload", { method: "POST", type: "text/csv", body: f }).then(function (res) {
+      if (res.status !== 202) { upError(res); return; }
+      $("file").value = "";
+      var said = "Received and stored privately. It will be scanned and checked in the next daily run. Press Check again tomorrow to see the result.";
+      return status().then(function (ok) { if (ok) upmsg(said); });
+    }).catch(lost).then(function () { sending = false; $("send").disabled = false; });
+  });
+
   $("reload").addEventListener("click", load);
   $("signout").addEventListener("click", function () {
     var t = token();
+    closeUpload();
     forget();
     if (t) fetch(cfg.url + "/auth/v1/logout", { method: "POST", headers: { apikey: cfg.anon, Authorization: "Bearer " + t } });
     start();
