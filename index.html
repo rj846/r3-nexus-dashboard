@@ -13,9 +13,9 @@
   dashboard_render.py rendered when the payload was published (one source of truth for the layout).
   The project URL and the public (anon / publishable) key are typed in once and kept in this browser only.
   The service role key never comes near this page.
-  "Upload statement" sends one Starling CSV to the Edge Function statement-upload, which accepts it only after a second
+  "Upload files" sends Starling and PayPal CSV files, one after another, to the Edge Function statement-upload, which accepts them only after a second
   sign-in step (an authenticator app). The page checks nothing that matters: every rule is enforced by that function.
-  The file's own name is not sent. img-src data: is there only for the QR code shown while an authenticator is set up.
+  A file's own name is not sent. img-src data: is there only for the QR code shown while an authenticator is set up.
 -->
 <style>
 /* R3 brand: charcoal #424242, teal #1ECED6, yellow #F2E006, light #F5F5F5; Lato where installed (nothing is downloaded). */
@@ -65,11 +65,11 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
   </form>
 </div>
 
-<div id="bar" class="hide"><button id="upopen" class="alt" type="button">Upload statement</button>
+<div id="bar" class="hide"><button id="upopen" class="alt" type="button">Upload files</button>
   <button id="reload" class="alt" type="button">Refresh</button>
   <button id="signout" class="alt" type="button">Sign out</button></div>
-<section id="up" class="box hide" aria-label="Upload a bank statement">
-  <b>Upload a bank statement</b>
+<section id="up" class="box hide" aria-label="Upload files">
+  <b>Upload files</b>
   <div id="upmsg" role="status" aria-live="polite"></div>
   <div id="enrol" class="hide">
     <p>Set up the second sign-in step, once. In 1Password or another authenticator app, scan this code, or type in the key below it.</p>
@@ -83,10 +83,11 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
     <button type="submit">Confirm</button>
   </form>
   <form id="fileForm" class="hide">
-    <label for="file">Starling statement (CSV), one month at a time</label>
-    <input id="file" type="file" accept=".csv,text/csv" required>
+    <label for="file">Starling statement and PayPal activity (CSV). Choose one or both</label>
+    <input id="file" type="file" accept=".csv,text/csv" multiple required>
     <button id="send" type="submit">Upload</button>
   </form>
+  <ul id="outcomes" class="hide" role="status" aria-live="polite"></ul>
   <div id="uplist" class="hide"><p class="sub">Your last uploads</p><ul id="upitems"></ul>
     <button id="upcheck" class="alt" type="button">Check again</button></div>
   <button id="upclose" class="alt" type="button">Close</button>
@@ -109,11 +110,14 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
     if (body.refresh_token) localStorage.setItem("r3n_refresh", body.refresh_token);
   }
   function forget() { sessionStorage.removeItem("r3n_token"); localStorage.removeItem("r3n_refresh"); }
-  function renew() {
+  // An end for every request of the upload box, the renewal of the session included: a request that never answers would keep it locked.
+  function limit(ms) { var c = new AbortController(); setTimeout(function () { c.abort(); }, ms); return c.signal; }
+  function renew(signal) {
     var rt = localStorage.getItem("r3n_refresh");
     if (!rt) return Promise.resolve(false);
-    return auth("token?grant_type=refresh_token", { refresh_token: rt }).then(function (r) {
+    return auth("token?grant_type=refresh_token", { refresh_token: rt }, signal || limit(30000)).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (b) {
+        if (localStorage.getItem("r3n_refresh") !== rt) return false;      // signed out or in again meanwhile: this answer is not used
         if (!r.ok || !b.access_token) { if (r.status >= 400 && r.status < 500) forget(); return false; }
         keep(b);
         return true;
@@ -121,9 +125,9 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
     }).catch(function () { return false; });
   }
 
-  function auth(path, body) {
+  function auth(path, body, signal) {
     return fetch(cfg.url + "/auth/v1/" + path, {
-      method: "POST", headers: { apikey: cfg.anon, "Content-Type": "application/json" }, body: JSON.stringify(body)
+      method: "POST", headers: { apikey: cfg.anon, "Content-Type": "application/json" }, body: JSON.stringify(body), signal: signal
     });
   }
 
@@ -308,16 +312,27 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
   });
 
   // ---- Upload statement. The Edge Function decides; this only asks and shows the answer.
-  var factor = null, sending = false;
+  // One authenticator action at a time: while one runs its buttons are off, and each step keeps the authenticator it began with.
+  // `visit` changes when the box is opened, closed or signed out, so an answer that arrives late is dropped.
+  // Closing does not end the running request, so it does not end the lock either: the buttons stay off until the request has settled
+  // (at most 30 seconds), and a step of an earlier visit is never followed by the next one.
+  var factor = null, sending = false, visit = 0, working = 0, deadline = null;
+  function buttons() { ["upopen", "upcheck", "send"].forEach(function (id) { $(id).disabled = working > 0 || sending; }); $("mfaForm").querySelector("button").disabled = working > 0; $("pick").disabled = working > 0; }
+  function locked(step) {
+    function end(x) { working--; buttons(); return x; }
+    deadline = limit(30000);                      // for the whole step: every request in it, and a renewal between them
+    working++; buttons();
+    return step().then(end, function (e) { end(); throw e; });
+  }
   var SAID = {
-    not_allowed: "This sign-in is not allowed to upload statements.",
+    not_allowed: "This sign-in is not allowed to upload files.",
     authenticator_not_approved: "That authenticator is set up, but it has not been approved for uploads. Nothing was uploaded.",
     suspended: "R3 Nexus is switched off at the moment, so nothing was uploaded.",
-    not_a_csv: "That is not a CSV file. In Starling, choose the CSV option when you export the statement.",
-    not_a_starling_csv: "That file does not look like a Starling statement CSV. Nothing was uploaded.",
-    too_large: "That file is too large for a monthly statement. Nothing was uploaded.",
-    already_imported: "That statement is already in Nexus. Nothing was changed.",
-    one_at_a_time: "Your last upload is still being checked. Wait for its result, then upload the next one.",
+    not_a_csv: "That is not a CSV file. Choose the CSV option when you export it.",
+    not_a_known_file: "That is not a Starling statement or a PayPal activity export. Nothing was uploaded.",
+    too_large: "That file is too large. Nothing was uploaded.",
+    already_imported: "That file is already in Nexus. Nothing was changed.",
+    one_at_a_time: "The last file of this kind is still being checked. Wait for its result, then upload the next one.",
     inbox_not_private: "The private inbox did not pass its safety check, so nothing was uploaded.",
     not_stored: "The upload could not be confirmed. Press Check again before you retry."
   };
@@ -326,9 +341,11 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
   function authed(path, opts, retried) {
     var o = opts || {}, headers = { apikey: cfg.anon, Authorization: "Bearer " + token() };
     if (o.type) headers["Content-Type"] = o.type;
-    return fetch(cfg.url + path, { method: o.method || "GET", cache: "no-store", headers: headers, body: o.body }).then(function (r) {
+    var mine = visit, until = o.until || (working ? deadline : limit(120000));       // a file has two minutes, everything else its step's deadline
+    return fetch(cfg.url + path, { method: o.method || "GET", cache: "no-store", headers: headers, body: o.body, signal: until }).then(function (r) {
       if (r.status === 401 && !retried) {
-        return renew().then(function (ok) { return ok ? authed(path, opts, true) : { status: 401, body: {} }; });
+        if (mine !== visit) return { status: 401, body: {} };       // closed or signed out: nothing more is asked
+        return renew(until).then(function (ok) { return ok && mine === visit ? authed(path, { method: o.method, type: o.type, body: o.body, until: until }, true) : { status: 401, body: {} }; });
       }
       return r.json().catch(function () { return {}; }).then(function (b) { return { status: r.status, body: b }; });
     });
@@ -346,31 +363,40 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
   function day(iso) { return /^\d{4}-\d{2}-\d{2}$/.test(iso || "") ? iso.slice(8) + "/" + iso.slice(5, 7) + "/" + iso.slice(0, 4) : "unknown date"; }
   function describe(u) {
     var when = /^nexus-(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)/.exec(u.ref || "");
-    var text = (when ? when[3] + "/" + when[2] + "/" + when[1] + " " + when[4] + ":" + when[5] + " UTC: " : "");
+    var kind = u.kind === "paypal" ? "PayPal, " : "Starling, ";
+    var text = (when ? when[3] + "/" + when[2] + "/" + when[1] + " " + when[4] + ":" + when[5] + " UTC: " : "") + kind;
     if (u.state === "waiting") return text + "received, waiting for its checks";
     if (u.state === "quarantined") return text + "blocked, not imported (" + (WHY[u.reasons] || "it did not pass the safety checks") + ")";
     if (u.state === "not_stored") return text + "did not arrive. Please upload it again";
     text += u.state === "duplicate" ? "already in Nexus, nothing added" : u.state === "imported" ? "imported" : "unknown result";
-    if (u.period_start) text += ", " + day(u.period_start) + " to " + day(u.period_end) + ", " + u.txn_count + " transactions";
-    if (u.state === "imported" && u.totals !== "verified") text += ". Its totals are NOT verified yet";
+    if (u.period_start) text += ", " + day(u.period_start) + " to " + day(u.period_end) + ", " + u.txn_count + (u.kind === "paypal" ? " movements" : " transactions");
+    if (u.state === "imported" && u.kind === "paypal") {
+      text += u.totals === "bank_funding_reconciled" ? ". Bank top-ups pair up to " + day(u.funding_reconciled_to) : ". NOT yet checked against your bank statement";
+    } else if (u.state === "imported" && u.totals !== "verified") text += ". Its totals are NOT verified yet";
     return text;
   }
   function status() {
-    return authed("/functions/v1/statement-upload").then(function (res) {
+    var mine = visit;
+    return locked(function () {                   // two quick presses must not ask twice, and so not start two set-ups
+      return authed("/functions/v1/statement-upload");
+    }).then(function (res) {
+      if (mine !== visit) return false;
       if (res.status !== 200) { upError(res); return false; }
       $("upitems").textContent = "";
       (res.body.uploads || []).forEach(function (u) { var li = document.createElement("li"); li.textContent = describe(u); $("upitems").appendChild(li); });
       if (!$("upitems").firstChild) { var none = document.createElement("li"); none.textContent = "None yet"; $("upitems").appendChild(none); }
       show("mfaForm", false); show("enrol", false); show("fileForm", true); show("uplist", true);
       return true;
-    }).catch(function () { lost(); return false; });
+    }).catch(function () { if (mine === visit) lost(); return false; });
   }
   function made(iso) { return day(String(iso || "").slice(0, 10)); }
   // Ask for a code. With more than one confirmed authenticator the person chooses: only the function knows which is approved.
   function askCode(note) {
     show("fileForm", false); show("uplist", false); show("enrol", false); show("mfaForm", false); show("pickBox", false);
     factor = null;
-    return factors("user").then(function (res) {
+    var mine = visit;
+    return locked(function () { return factors("user").then(function (res) {
+      if (mine !== visit) return;
       if (res.status !== 200) { upError(res); return; }
       var all = res.body.factors || [];
       var good = all.filter(function (f) { return f.status === "verified" && f.factor_type === "totp"; });
@@ -391,20 +417,23 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
         show("mfaForm", true); $("mfa").focus();
         return;
       }
-      return setUp(all);
-    }).catch(lost);
+      return setUp(all, mine);
+    }); }).catch(function () { if (mine === visit) lost(); });
   }
   // A first authenticator. Only a set-up that THIS page started and did not finish is removed; any other is left alone.
-  function setUp(all) {
-    var mine = localStorage.getItem("r3n_setup"), old = all.filter(function (f) { return mine && f.id === mine && f.status !== "verified"; })[0];
+  function setUp(all, mine) {
+    var started = localStorage.getItem("r3n_setup"), old = all.filter(function (f) { return started && f.id === started && f.status !== "verified"; })[0];
     return (old ? factors("factors/" + encodeURIComponent(old.id), "DELETE") : Promise.resolve()).then(function () {
       localStorage.removeItem("r3n_setup");
+      if (mine !== visit) return null;            // closed meanwhile: nothing new is started
       // the time keeps the name different from any other authenticator's: the auth service refuses two of the same name
       return factors("factors", "POST", { factor_type: "totp", friendly_name: "R3 Nexus " + new Date().toISOString().slice(0, 19).replace("T", " ") });
     }).then(function (r) {
+      if (!r) return;
       if (r.status !== 200 || !r.body.totp) { upmsg("The second sign-in step could not be set up. Close this and try again.", true); return; }
+      localStorage.setItem("r3n_setup", r.body.id);      // remembered even if the box was closed meanwhile, so it can be cleared later
+      if (mine !== visit) return;
       factor = r.body.id;
-      localStorage.setItem("r3n_setup", factor);
       var qr = r.body.totp.qr_code || "";
       $("qr").src = qr.indexOf("data:image/svg+xml") === 0 ? qr : "data:image/svg+xml;utf-8," + encodeURIComponent(qr);
       $("secret").textContent = r.body.totp.secret || "";
@@ -412,42 +441,61 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
     });
   }
   function clearSecret() { $("qr").removeAttribute("src"); $("secret").textContent = ""; $("mfa").value = ""; }
-  function closeUpload() { clearSecret(); $("file").value = ""; show("up", false); }
-  $("upopen").addEventListener("click", function () { show("up", true); show("mfaForm", false); show("enrol", false); show("fileForm", false); show("uplist", false); upmsg("Checking..."); status().then(function (ok) { if (ok) upmsg(""); }); });
+  function closeUpload() { visit++; factor = null; clearSecret(); $("file").value = ""; show("outcomes", false); show("up", false); }
+  $("upopen").addEventListener("click", function () { if (working || sending) return; visit++; show("outcomes", false); show("up", true); show("mfaForm", false); show("enrol", false); show("fileForm", false); show("uplist", false); upmsg("Checking..."); status().then(function (ok) { if (ok) upmsg(""); }); });
   $("upclose").addEventListener("click", closeUpload);
-  $("upcheck").addEventListener("click", function () { upmsg("Checking..."); status().then(function (ok) { if (ok) upmsg(""); }); });
+  $("upcheck").addEventListener("click", function () { if (working || sending) return; upmsg("Checking..."); status().then(function (ok) { if (ok) upmsg(""); }); });
   $("mfaForm").addEventListener("submit", function (ev) {
     ev.preventDefault();
-    var code = $("mfa").value.trim();
-    if ($("enrol").classList.contains("hide")) factor = $("pick").value;
-    if (!factor || !/^[0-9]{6}$/.test(code)) { upmsg("Enter the 6-digit code.", true); return; }
-    factors("factors/" + encodeURIComponent(factor) + "/challenge", "POST", {}).then(function (c) {
-      if (c.status !== 200) return c;
-      return factors("factors/" + encodeURIComponent(factor) + "/verify", "POST", { challenge_id: c.body.id, code: code });
-    }).then(function (r) {
+    if (working) return;
+    var code = $("mfa").value.trim(), mine = visit;
+    var chosen = $("enrol").classList.contains("hide") ? $("pick").value : factor;      // fixed for this attempt
+    if (!chosen || !/^[0-9]{6}$/.test(code)) { upmsg("Enter the 6-digit code.", true); return; }
+    var path = "factors/" + encodeURIComponent(chosen);
+    locked(function () { return factors(path + "/challenge", "POST", {}).then(function (c) {
+      if (c.status !== 200 || mine !== visit) return c;      // closed meanwhile: the code is not sent
+      return factors(path + "/verify", "POST", { challenge_id: c.body.id, code: code });
+    }); }).then(function (r) {
+      if (mine !== visit) return;                 // closed or signed out meanwhile: the answer is not used
       $("mfa").value = "";
       if (r.status !== 200 || !r.body.access_token) { upmsg(r.status === 429 ? "Too many tries. Wait a minute, then use a new code." : "That code did not work. Use the newest code in the app.", true); return; }
       keep(r.body);
-      if (localStorage.getItem("r3n_setup") === factor) localStorage.removeItem("r3n_setup");
+      if (localStorage.getItem("r3n_setup") === chosen) localStorage.removeItem("r3n_setup");
       clearSecret();
       show("enrol", false); show("mfaForm", false);
       upmsg("");
       return status();
-    }).catch(lost);
+    }).catch(function () { if (mine === visit) lost(); });
   });
   $("fileForm").addEventListener("submit", function (ev) {
     ev.preventDefault();
-    var f = $("file").files[0];
-    if (!f || sending) return;
-    if (!/\.csv$/i.test(f.name)) { upmsg(SAID.not_a_csv, true); return; }
-    sending = true; $("send").disabled = true;
-    upmsg("Uploading...");
-    authed("/functions/v1/statement-upload", { method: "POST", type: "text/csv", body: f }).then(function (res) {
-      if (res.status !== 202) { upError(res); return; }
+    var files = Array.prototype.slice.call($("file").files), mine = visit;
+    if (!files.length || sending || working) return;
+    sending = true; buttons(); $("outcomes").textContent = ""; show("outcomes", true);
+    var received = 0, stop = null;
+    function say(name, text, bad) { var li = document.createElement("li"); li.textContent = name + ": " + text; li.className = bad ? "na" : ""; $("outcomes").appendChild(li); }
+    // One after another, each with its own answer. A refused file does not stop the others; a sign-in problem does.
+    files.reduce(function (before, f, i) {
+      return before.then(function () {
+        if (mine !== visit || stop) return;
+        if (!/\.csv$/i.test(f.name)) { say(f.name, SAID.not_a_csv, true); return; }
+        upmsg("Uploading " + (i + 1) + " of " + files.length + "...");
+        return authed("/functions/v1/statement-upload", { method: "POST", type: "text/csv", body: f }).then(function (res) {
+          if (mine !== visit) return;
+          if (res.status === 202) { received++; say(f.name, "received (" + (res.body.kind === "paypal" ? "PayPal" : "Starling") + ")"); return; }
+          if (res.status === 401 || /^(code_required|authenticator_not_approved|not_allowed|suspended)$/.test(res.body.error || "")) { stop = res; say(f.name, "not uploaded", true); return; }
+          say(f.name, SAID[res.body.error] || "The upload service is not available just now. Nothing was uploaded.", true);
+        }, function () { if (mine === visit) say(f.name, "could not be confirmed. Press Check again before you retry", true); });
+      });
+    }, Promise.resolve()).then(function () {
+      sending = false; buttons();
+      if (mine !== visit) return;
       $("file").value = "";
-      var said = "Received and stored privately. It will be scanned and checked in the next daily run. Press Check again tomorrow to see the result.";
-      return status().then(function (ok) { if (ok) upmsg(said); });
-    }).catch(lost).then(function () { sending = false; $("send").disabled = false; });
+      if (stop) { upError(stop); return; }
+      return status().then(function (ok) {
+        if (ok && mine === visit) upmsg(received ? "Received and stored privately. The files will be scanned and checked in the next daily run. Press Check again tomorrow to see the results." : "Nothing was uploaded.", !received);
+      });
+    });
   });
 
   $("reload").addEventListener("click", load);
