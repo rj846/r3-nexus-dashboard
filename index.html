@@ -13,7 +13,7 @@
   dashboard_render.py rendered when the payload was published (one source of truth for the layout).
   The project URL and the public (anon / publishable) key are typed in once and kept in this browser only.
   The service role key never comes near this page.
-  "Upload files" sends Starling and PayPal CSV files, one after another, to the Edge Function statement-upload, which accepts them only after a second
+  "Upload files" sends Starling, PayPal and Klarna CSV files and SumUp and American Express PDF files, one after another, to the Edge Function statement-upload, which accepts them only after a second
   sign-in step (an authenticator app). The page checks nothing that matters: every rule is enforced by that function.
   A file's own name is not sent. img-src data: is there only for the QR code shown while an authenticator is set up.
 -->
@@ -83,8 +83,8 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
     <button type="submit">Confirm</button>
   </form>
   <form id="fileForm" class="hide">
-    <label for="file">Starling statement and PayPal activity (CSV). Choose one or both</label>
-    <input id="file" type="file" accept=".csv,text/csv" multiple required>
+    <label for="file">Starling, PayPal and Klarna (CSV), SumUp payout report and Amex statement (PDF). Choose any or all</label>
+    <input id="file" type="file" accept=".csv,.pdf,text/csv,application/pdf" multiple required>
     <button id="send" type="submit">Upload</button>
   </form>
   <ul id="outcomes" class="hide" role="status" aria-live="polite"></ul>
@@ -328,8 +328,9 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
     not_allowed: "This sign-in is not allowed to upload files.",
     authenticator_not_approved: "That authenticator is set up, but it has not been approved for uploads. Nothing was uploaded.",
     suspended: "R3 Nexus is switched off at the moment, so nothing was uploaded.",
-    not_a_csv: "That is not a CSV file. Choose the CSV option when you export it.",
-    not_a_known_file: "That is not a Starling statement or a PayPal activity export. Nothing was uploaded.",
+    not_a_csv: "That is not a CSV or PDF file. Nothing was uploaded.",
+    sumup_payments_report: "That is SumUp's payments report. In SumUp, download the Payout report instead. Nothing was uploaded.",
+    not_a_known_file: "Nexus does not recognise this file, so nothing was uploaded. It takes the Starling, PayPal and Klarna CSV files, the SumUp payout report and the Amex statement (PDF).",
     too_large: "That file is too large. Nothing was uploaded.",
     already_imported: "That file is already in Nexus. Nothing was changed.",
     one_at_a_time: "The last file of this kind is still being checked. Wait for its result, then upload the next one.",
@@ -337,6 +338,8 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
     not_stored: "The upload could not be confirmed. Press Check again before you retry."
   };
   var WHY = { malware: "the virus scan found a problem", not_a_readable_statement: "it could not be read as a statement" };
+  var NAMES = { starling: "Starling", paypal: "PayPal", klarna: "Klarna", sumup: "SumUp", amex: "Amex" };
+  function why(code) { return WHY[code] || (/^provider_file:/.test(code || "") ? "its figures do not add up, or it contradicts a file already in Nexus" : "it did not pass the safety checks"); }
   function upmsg(text, err) { $("upmsg").textContent = text || ""; $("upmsg").className = err ? "na" : ""; }
   function authed(path, opts, retried) {
     var o = opts || {}, headers = { apikey: cfg.anon, Authorization: "Bearer " + token() };
@@ -363,15 +366,19 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
   function day(iso) { return /^\d{4}-\d{2}-\d{2}$/.test(iso || "") ? iso.slice(8) + "/" + iso.slice(5, 7) + "/" + iso.slice(0, 4) : "unknown date"; }
   function describe(u) {
     var when = /^nexus-(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)/.exec(u.ref || "");
-    var kind = u.kind === "paypal" ? "PayPal, " : "Starling, ";
+    var kind = (NAMES[u.kind] || "Starling") + ", ";
     var text = (when ? when[3] + "/" + when[2] + "/" + when[1] + " " + when[4] + ":" + when[5] + " UTC: " : "") + kind;
     if (u.state === "waiting") return text + "received, waiting for its checks";
-    if (u.state === "quarantined") return text + "blocked, not imported (" + (WHY[u.reasons] || "it did not pass the safety checks") + ")";
+    if (u.state === "quarantined") return text + "blocked, not imported (" + why(u.reasons) + ")";
     if (u.state === "not_stored") return text + "did not arrive. Please upload it again";
     text += u.state === "duplicate" ? "already in Nexus, nothing added" : u.state === "imported" ? "imported" : "unknown result";
-    if (u.period_start) text += ", " + day(u.period_start) + " to " + day(u.period_end) + ", " + u.txn_count + (u.kind === "paypal" ? " movements" : " transactions");
+    if (u.period_start) text += ", " + day(u.period_start) + " to " + day(u.period_end) + ", " + u.txn_count + (!NAMES[u.kind] || u.kind === "starling" ? " transactions" : u.kind === "klarna" || u.kind === "sumup" ? " entries" : " movements");
     if (u.state === "imported" && u.kind === "paypal") {
       text += u.totals === "bank_funding_reconciled" ? ". Bank top-ups pair up to " + day(u.funding_reconciled_to) : ". NOT yet checked against your bank statement";
+    } else if (u.state === "imported" && (u.kind === "klarna" || u.kind === "sumup")) {
+      text += u.totals === "bank_payments_reconciled" ? ". Its payouts match your bank up to " + day(u.funding_reconciled_to) : ". NOT yet confirmed by your bank statement";
+    } else if (u.state === "imported" && u.kind === "amex") {
+      text += ". Its totals add up" + (u.totals === "bank_payments_reconciled" ? " and your card payment matches your bank" : ". No card payment confirmed by your bank yet");
     } else if (u.state === "imported" && u.totals !== "verified") text += ". Its totals are NOT verified yet";
     return text;
   }
@@ -478,11 +485,12 @@ button.alt{background:#fff;color:#424242;margin:0 0 12px 6px;padding:6px 16px}
     files.reduce(function (before, f, i) {
       return before.then(function () {
         if (mine !== visit || stop) return;
-        if (!/\.csv$/i.test(f.name)) { say(f.name, SAID.not_a_csv, true); return; }
+        if (!/\.(csv|pdf)$/i.test(f.name)) { say(f.name, SAID.not_a_csv, true); return; }
+        var type = /\.pdf$/i.test(f.name) ? "application/pdf" : "text/csv";
         upmsg("Uploading " + (i + 1) + " of " + files.length + "...");
-        return authed("/functions/v1/statement-upload", { method: "POST", type: "text/csv", body: f }).then(function (res) {
+        return authed("/functions/v1/statement-upload", { method: "POST", type: type, body: f }).then(function (res) {
           if (mine !== visit) return;
-          if (res.status === 202) { received++; say(f.name, "received (" + (res.body.kind === "paypal" ? "PayPal" : "Starling") + ")"); return; }
+          if (res.status === 202) { received++; say(f.name, "received (" + (NAMES[res.body.kind] || "Starling") + ")"); return; }
           if (res.status === 401 || /^(code_required|authenticator_not_approved|not_allowed|suspended)$/.test(res.body.error || "")) { stop = res; say(f.name, "not uploaded", true); return; }
           say(f.name, SAID[res.body.error] || "The upload service is not available just now. Nothing was uploaded.", true);
         }, function () { if (mine === visit) say(f.name, "could not be confirmed. Press Check again before you retry", true); });
